@@ -1,0 +1,41 @@
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ "main" ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate Android platform files if missing
+        working-directory: coconut_business_manager
+        run: |
+          if [ ! -d android ]; then
+            flutter create --platforms=android --project-name=coconut_business_manager .
+          fi
+
+      - name: Get packages
+        working-directory: coconut_business_manager
+        run: flutter pub get
+
+      - name: Build release APK
+        working-directory: coconut_business_manager
+        run: flutter build apk --release
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: coconut-business-manager-android-apk
+          path: coconut_business_manager/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
