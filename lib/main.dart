@@ -44,6 +44,20 @@ class AppDb {
     });
   }
 
+  Future<void> update(int id, String kind, String item, double qty, String unit,
+      double amount, String note) async {
+    final db = await database;
+    await db.update('entries', {
+      'kind': kind, 'item': item, 'quantity': qty, 'unit': unit,
+      'amount': amount, 'note': note,
+    }, where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<void> delete(int id) async {
+    final db = await database;
+    await db.delete('entries', where: 'id = ?', whereArgs: [id]);
+  }
+
   Future<List<Map<String, Object?>>> all() async {
     final db = await database;
     return db.query('entries', orderBy: 'created_at DESC');
@@ -75,11 +89,27 @@ class _HomePageState extends State<HomePage> {
   int tab = 0;
   Future<List<Map<String, Object?>>> load() => AppDb.instance.all();
 
-  Future<void> openEntry(String kind) async {
+  Future<void> openEntry(String kind, {Map<String, Object?>? existing}) async {
     await Navigator.push(context, MaterialPageRoute(
-      builder: (_) => EntryPage(kind: kind),
+      builder: (_) => EntryPage(kind: kind, existing: existing),
     ));
-    setState(() {});
+    if (mounted) setState(() {});
+  }
+
+  Future<void> deleteEntry(Map<String, Object?> entry) async {
+    final id = (entry['id'] as num).toInt();
+    final ok = await showDialog<bool>(context: context, builder: (ctx) => AlertDialog(
+      title: const Text('Delete this record?'),
+      content: const Text('This record will be permanently deleted from this phone.'),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('Cancel')),
+        FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('Delete')),
+      ],
+    ));
+    if (ok == true) {
+      await AppDb.instance.delete(id);
+      if (mounted) setState(() {});
+    }
   }
 
   @override
@@ -96,7 +126,9 @@ class _HomePageState extends State<HomePage> {
           final expenses = rows.where((e) => e['kind'] == 'Expense' || e['kind'] == 'Purchase')
               .fold<double>(0, (s, e) => s + (e['amount'] as num).toDouble());
           if (tab == 1) return InventoryView(rows: rows);
-          if (tab == 2) return RecordsView(rows: rows);
+          if (tab == 2) return RecordsView(rows: rows,
+            onEdit: (e) => openEntry(e['kind'] as String, existing: e),
+            onDelete: deleteEntry);
           return DashboardView(sales: sales, expenses: expenses, rows: rows,
             onAdd: openEntry);
         },
@@ -216,18 +248,26 @@ class InventoryView extends StatelessWidget {
 
 class RecordsView extends StatelessWidget {
   final List<Map<String, Object?>> rows;
-  const RecordsView({super.key, required this.rows});
+  final ValueChanged<Map<String, Object?>> onEdit;
+  final ValueChanged<Map<String, Object?>> onDelete;
+  const RecordsView({super.key, required this.rows, required this.onEdit, required this.onDelete});
   @override
   Widget build(BuildContext context) => ListView(padding: const EdgeInsets.all(16), children: [
+    const Text('Tap the three-dot menu on a purchase, sale or expense to edit or delete it.'),
+    const SizedBox(height: 10),
     if (rows.isEmpty) const Text('No business records yet.')
-    else ...rows.map((e) => RecordTile(entry: e)),
+    else ...rows.map((e) => RecordTile(entry: e,
+      onEdit: ['Purchase', 'Sale', 'Expense'].contains(e['kind']) ? () => onEdit(e) : null,
+      onDelete: ['Purchase', 'Sale', 'Expense'].contains(e['kind']) ? () => onDelete(e) : null)),
     const SizedBox(height: 24),
   ]);
 }
 
 class RecordTile extends StatelessWidget {
   final Map<String, Object?> entry;
-  const RecordTile({super.key, required this.entry});
+  final VoidCallback? onEdit;
+  final VoidCallback? onDelete;
+  const RecordTile({super.key, required this.entry, this.onEdit, this.onDelete});
   @override
   Widget build(BuildContext context) {
     final dt = DateTime.tryParse(entry['created_at'] as String? ?? '');
@@ -238,14 +278,24 @@ class RecordTile extends StatelessWidget {
         '${(entry['note'] as String).isEmpty ? '' : ' • ${entry['note']}'}'
         '${dt == null ? '' : '\n${dateFmt.format(dt)}'}'),
       isThreeLine: (entry['note'] as String).isNotEmpty,
-      trailing: Text(money.format((entry['amount'] as num).toDouble())),
+      trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+        Text(money.format((entry['amount'] as num).toDouble())),
+        if (onEdit != null || onDelete != null) PopupMenuButton<String>(
+          onSelected: (v) { if (v == 'edit') onEdit?.call(); if (v == 'delete') onDelete?.call(); },
+          itemBuilder: (_) => [
+            if (onEdit != null) const PopupMenuItem(value: 'edit', child: ListTile(leading: Icon(Icons.edit_outlined), title: Text('Edit'))),
+            if (onDelete != null) const PopupMenuItem(value: 'delete', child: ListTile(leading: Icon(Icons.delete_outline), title: Text('Delete'))),
+          ],
+        ),
+      ]),
     ));
   }
 }
 
 class EntryPage extends StatefulWidget {
   final String kind;
-  const EntryPage({super.key, required this.kind});
+  final Map<String, Object?>? existing;
+  const EntryPage({super.key, required this.kind, this.existing});
   @override
   State<EntryPage> createState() => _EntryPageState();
 }
@@ -254,10 +304,32 @@ class _EntryPageState extends State<EntryPage> {
   final formKey = GlobalKey<FormState>();
 
   @override
+  String? selectedItem;
+
   void initState() {
     super.initState();
+    selectedItem = suggestions.first;
     piecesCtrl.addListener(_updatePurchaseTotal);
     rateCtrl.addListener(_updatePurchaseTotal);
+    final e = widget.existing;
+    if (e != null) {
+      selectedItem = e['item'] as String? ?? suggestions.first;
+      itemCtrl.text = selectedItem!;
+      qtyCtrl.text = (e['quantity'] as num).toString();
+      amountCtrl.text = (e['amount'] as num).toString();
+      unit = e['unit'] as String? ?? 'kg';
+      final note = e['note'] as String? ?? '';
+      noteCtrl.text = note;
+      if (widget.kind == 'Purchase') {
+        final supplierMatch = RegExp(r'Farm/Supplier: (.*?) \|').firstMatch(note);
+        final rateMatch = RegExp(r'Rate: ₹([0-9.]+)/piece').firstMatch(note);
+        supplierCtrl.text = supplierMatch?.group(1) ?? '';
+        piecesCtrl.text = (e['quantity'] as num).toInt().toString();
+        rateCtrl.text = rateMatch?.group(1) ?? ((e['quantity'] as num) == 0 ? '0' : ((e['amount'] as num) / (e['quantity'] as num)).toStringAsFixed(2));
+        final cleaned = note.replaceFirst(RegExp(r'^Farm/Supplier: .*? \| Rate: ₹[0-9.]+/piece \| ?'), '');
+        noteCtrl.text = cleaned;
+      }
+    }
   }
 
   void _updatePurchaseTotal() {
@@ -300,13 +372,13 @@ class _EntryPageState extends State<EntryPage> {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    appBar: AppBar(title: Text('Add ${widget.kind}')),
+    appBar: AppBar(title: Text(widget.existing == null ? 'Add ${widget.kind}' : 'Edit ${widget.kind}')),
     body: Form(key: formKey, child: ListView(padding: const EdgeInsets.all(16), children: [
       DropdownButtonFormField<String>(
-        value: suggestions.first,
+        value: selectedItem,
         decoration: const InputDecoration(labelText: 'Item / product', border: OutlineInputBorder()),
         items: suggestions.map((s) => DropdownMenuItem(value: s, child: Text(s))).toList(),
-        onChanged: (v) => itemCtrl.text = v ?? suggestions.first,
+        onChanged: (v) { selectedItem = v ?? suggestions.first; itemCtrl.text = selectedItem!; },
       ),
       const SizedBox(height: 12),
       if (widget.kind == 'Purchase') ...[
@@ -369,7 +441,7 @@ class _EntryPageState extends State<EntryPage> {
         decoration: const InputDecoration(labelText: 'Notes (optional)', border: OutlineInputBorder())),
       const SizedBox(height: 20),
       FilledButton.icon(onPressed: saving ? null : save, icon: const Icon(Icons.save),
-        label: Text(saving ? 'Saving...' : 'Save ${widget.kind}')),
+        label: Text(saving ? 'Saving...' : (widget.existing == null ? 'Save ${widget.kind}' : 'Update ${widget.kind}'))),
     ])),
   );
 
@@ -402,12 +474,22 @@ class _EntryPageState extends State<EntryPage> {
       final rate = double.parse(rateCtrl.text);
       final supplier = supplierCtrl.text.trim();
       final purchaseNote = 'Farm/Supplier: $supplier | Rate: ₹${rate.toStringAsFixed(2)}/piece | $note';
-      await AppDb.instance.add('Purchase', 'Raw coconut', pieces.toDouble(), 'pieces',
-        double.parse(amountCtrl.text), purchaseNote);
+      if (widget.existing == null) {
+        await AppDb.instance.add('Purchase', 'Raw coconut', pieces.toDouble(), 'pieces',
+          double.parse(amountCtrl.text), purchaseNote);
+      } else {
+        await AppDb.instance.update((widget.existing!['id'] as num).toInt(), 'Purchase', 'Raw coconut',
+          pieces.toDouble(), 'pieces', double.parse(amountCtrl.text), purchaseNote);
+      }
     } else {
       final item = itemCtrl.text.isEmpty ? suggestions.first : itemCtrl.text;
-      await AppDb.instance.add(widget.kind, item, double.parse(qtyCtrl.text), unit,
-        double.parse(amountCtrl.text), note);
+      if (widget.existing == null) {
+        await AppDb.instance.add(widget.kind, item, double.parse(qtyCtrl.text), unit,
+          double.parse(amountCtrl.text), note);
+      } else {
+        await AppDb.instance.update((widget.existing!['id'] as num).toInt(), widget.kind, item,
+          double.parse(qtyCtrl.text), unit, double.parse(amountCtrl.text), note);
+      }
     }
     if (mounted) Navigator.pop(context);
   }
